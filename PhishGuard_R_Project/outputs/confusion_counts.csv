@@ -1,0 +1,3 @@
+"","TP","FP","FN","TN"
+"Logistic",558,50,46,516
+"RandomForest",575,27,29,539

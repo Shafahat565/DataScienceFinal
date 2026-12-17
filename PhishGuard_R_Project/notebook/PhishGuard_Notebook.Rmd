@@ -1,0 +1,450 @@
+---
+title: "PhishGuard: Phishing Website Detector (R Notebook)"
+subtitle: "Logistic Regression and Random Forest on the UCI Phishing Websites dataset"
+author: "Shafahat Nisar (FA23-BCS-115) & Sardar Daniyal Sagheer (FA23-BCS-154) | BCS-7A | Data Science Fundamentals"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 7, fig.height = 4)
+
+# The notebook lives in notebook/, the project root is one level up.
+root <- if (basename(getwd()) == "notebook") normalizePath("..") else getwd()
+p <- function(...) file.path(root, ...)
+dir.create(p("outputs", "figures"), recursive = TRUE, showWarnings = FALSE)
+dir.create(p("outputs", "models"), recursive = TRUE, showWarnings = FALSE)
+
+library(randomForest)   # random forest
+library(glmnet)         # logistic regression with a penalty (regularization)
+library(pROC)           # ROC curve and AUC
+library(ggplot2)        # plots
+```
+
+# What this notebook does
+
+We build a model that looks at 30 simple facts about a website (is the URL very long, does it use HTTPS properly, how old is the domain, ...) and decides: **Phishing** or **Legitimate**.
+
+Pipeline: load data -> clean -> split -> train two models -> evaluate -> save models for the Shiny app.
+
+The two models are chosen on purpose:
+
+* **Logistic regression** (with a regularization penalty, like your Regularization lecture): simple, fast, and easy to explain (each feature gets one weight).
+* **Random forest**: many decision trees voting together, usually more accurate on this kind of table.
+
+# Load the data
+
+```{r load}
+raw <- read.csv(p("data", "phishing_raw.csv"))
+dim(raw)
+head(raw[, 1:8])
+```
+
+Every feature is coded **-1, 0 or 1**. The column `Result` is the label: **-1 = phishing, 1 = legitimate**. The column `id` is only a row number.
+
+# Clean the data
+
+```{r clean}
+dat <- raw[, setdiff(names(raw), "id")]       # drop the row number
+cat("Missing values:", sum(is.na(dat)), "\n")
+cat("Duplicate rows :", sum(duplicated(dat)), "of", nrow(dat), "\n")
+```
+
+**Important finding:** about half of the rows are exact copies of other rows. If we split randomly, the same website pattern can land in both the training set and the test set, and the model would look better than it really is (this is called *data leakage*). So we **remove duplicates before splitting**.
+
+```{r dedupe}
+label_it <- function(d) {
+  d$Result <- factor(ifelse(d$Result == -1, "Phishing", "Legitimate"),
+                     levels = c("Legitimate", "Phishing"))
+  d
+}
+dat_all <- label_it(dat)                       # with duplicates (used only for the comparison later)
+dat_u   <- label_it(dat[!duplicated(dat), ])   # unique rows (used for the real experiment)
+
+rbind(with_duplicates = table(dat_all$Result),
+      unique_rows     = table(dat_u$Result))
+```
+
+```{r balance-plot}
+bal <- as.data.frame(table(dat_u$Result))
+names(bal) <- c("Class", "Count")
+g <- ggplot(bal, aes(Class, Count, fill = Class)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = Count), vjust = -0.4) +
+  scale_fill_manual(values = c(Legitimate = "#2E7D32", Phishing = "#C62828")) +
+  labs(title = "Class balance after removing duplicates", y = "Websites", x = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "none")
+ggsave(p("outputs", "figures", "01_class_balance.png"), g, width = 6, height = 4, dpi = 150)
+g
+```
+
+The classes are almost balanced, so plain accuracy is a fair first metric. We will still report precision, recall and F1.
+
+# Which features move with the label?
+
+A quick look before modelling: the correlation of each feature with the label (positive means "value 1 goes with legitimate").
+
+```{r corr}
+num_y <- ifelse(dat_u$Result == "Legitimate", 1, -1)
+cors <- sapply(setdiff(names(dat_u), "Result"), function(f) cor(dat_u[[f]], num_y))
+cor_df <- data.frame(feature = names(cors), correlation = as.numeric(cors))
+cor_df <- cor_df[order(-abs(cor_df$correlation)), ]
+head(cor_df, 10)
+cat("Features with negative correlation:", sum(cors < 0), "of", length(cors), "\n")
+
+g <- ggplot(head(cor_df, 12), aes(reorder(feature, abs(correlation)), correlation, fill = correlation > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "#2E7D32", "FALSE" = "#C62828"), guide = "none") +
+  labs(title = "Top 12 features by correlation with the label", x = NULL, y = "Correlation with Legitimate") +
+  theme_minimal(base_size = 11)
+ggsave(p("outputs", "figures", "02_correlation.png"), g, width = 7, height = 4.2, dpi = 150)
+g
+```
+
+Note: the numeric direction is not the same for every feature (some are negative), so we always trust what the **data** says, not what we guess from the feature name. This is exactly why we let a model learn the weights.
+
+# Train / test split (80 / 20, stratified)
+
+Stratified means each class keeps the same share in both parts.
+
+```{r split}
+set.seed(2026)
+pick <- function(cls) {
+  idx <- which(dat_u$Result == cls)
+  sample(idx, round(0.2 * length(idx)))
+}
+test_idx <- c(pick("Phishing"), pick("Legitimate"))
+train <- dat_u[-test_idx, ]
+test  <- dat_u[test_idx, ]
+c(train = nrow(train), test = nrow(test))
+rbind(train = table(train$Result), test = table(test$Result))
+```
+
+# Model 1: Logistic regression (with regularization)
+
+It learns a weight for every feature, adds them up, and squeezes the total into a probability with the sigmoid function. We model the probability of **Phishing**.
+
+## First try: plain logistic regression (`glm`) and a warning sign
+
+```{r glm-plain}
+glm_plain <- glm(Result ~ ., data = train, family = binomial)
+sm <- summary(glm_plain)$coefficients
+round(sm[order(-abs(sm[, "Estimate"]))[1:3], ], 3)
+table(Prefix_Suffix = train$Prefix_Suffix, Result = train$Result)
+```
+
+Look at `Prefix_Suffix`: its weight is huge (about -9) with an enormous standard error, and the table shows why. **Every website with `Prefix_Suffix = 1` is legitimate (zero phishing)**. The classes are perfectly separated on that value, so plain logistic regression pushes the weight towards infinity. The predictions still work, but the weights can no longer be explained.
+
+## Fix: add a penalty (regularization)
+
+Regularization adds a cost for large weights (the lambda term in your Regularization lecture) so that no single weight can explode. We use the **ridge** penalty (`alpha = 0` in `glmnet`) and let 5-fold cross-validation choose lambda.
+
+```{r logit}
+feat <- setdiff(names(train), "Result")
+x_train <- as.matrix(train[, feat]);  y_train <- train$Result
+x_test  <- as.matrix(test[, feat])
+
+set.seed(2026)
+t0 <- Sys.time()
+cvfit <- cv.glmnet(x_train, y_train, family = "binomial", alpha = 0, nfolds = 5)
+lambda_best <- cvfit$lambda.min
+logit <- glmnet(x_train, y_train, family = "binomial", alpha = 0, lambda = lambda_best)
+t_logit <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+
+p_logit <- as.numeric(predict(logit, newx = x_test, type = "response"))   # probability of Phishing
+cat("Chosen lambda:", signif(lambda_best, 3), "| training time (secs):", round(t_logit, 2), "\n")
+
+b <- as.matrix(coef(logit))[, 1]            # intercept + 30 weights
+round(sort(abs(b[-1]), decreasing = TRUE)[1:8], 3)
+```
+
+Now the biggest weights are sensible and no weight is extreme. The sign tells the direction: a positive weight pushes towards **Phishing**, a negative weight towards **Legitimate**.
+
+# Model 2: Random forest
+
+It builds many decision trees, each on a random sample of rows and a random subset of features, and lets them vote.
+
+```{r rf}
+set.seed(2026)
+t0 <- Sys.time()
+rf <- randomForest(Result ~ ., data = train, ntree = 300, importance = TRUE)
+t_rf <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+
+p_rf <- predict(rf, newdata = test, type = "prob")[, "Phishing"]
+round(t_rf, 2)
+rf
+```
+
+Both models train in a few seconds on an ordinary laptop.
+
+# Evaluate on the test set
+
+```{r evaluate}
+evaluate <- function(prob, truth, thr = 0.5) {
+  pred <- factor(ifelse(prob >= thr, "Phishing", "Legitimate"), levels = levels(truth))
+  tp <- sum(pred == "Phishing"   & truth == "Phishing")
+  tn <- sum(pred == "Legitimate" & truth == "Legitimate")
+  fp <- sum(pred == "Phishing"   & truth == "Legitimate")
+  fn <- sum(pred == "Legitimate" & truth == "Phishing")
+  precision <- tp / (tp + fp); recall <- tp / (tp + fn)
+  r <- pROC::roc(truth, prob, levels = c("Legitimate", "Phishing"), direction = "<", quiet = TRUE)
+  list(cm = c(TP = tp, FP = fp, FN = fn, TN = tn),
+       metrics = c(Accuracy = (tp + tn) / (tp + tn + fp + fn), Precision = precision,
+                   Recall = recall, Specificity = tn / (tn + fp),
+                   F1 = 2 * precision * recall / (precision + recall),
+                   AUC = as.numeric(pROC::auc(r))),
+       roc = r)
+}
+
+ev_logit <- evaluate(p_logit, test$Result)
+ev_rf    <- evaluate(p_rf,    test$Result)
+
+metrics <- rbind(Logistic = ev_logit$metrics, RandomForest = ev_rf$metrics)
+round(metrics, 4)
+```
+
+Confusion matrix counts (positive class = Phishing):
+
+```{r cm}
+cms <- rbind(Logistic = ev_logit$cm, RandomForest = ev_rf$cm)
+cms
+```
+
+How to read it: **TP** = phishing caught, **FN** = phishing missed (the dangerous mistake), **FP** = legitimate site wrongly blocked, **TN** = legitimate site correctly allowed.
+
+```{r cm-plot}
+cm_long <- function(cm, name) {
+  data.frame(Model = name,
+             Actual = c("Phishing", "Phishing", "Legitimate", "Legitimate"),
+             Predicted = c("Phishing", "Legitimate", "Phishing", "Legitimate"),
+             Count = c(cm["TP"], cm["FN"], cm["FP"], cm["TN"]))
+}
+cmdf <- rbind(cm_long(ev_logit$cm, "Logistic regression"), cm_long(ev_rf$cm, "Random forest"))
+g <- ggplot(cmdf, aes(Predicted, Actual, fill = Count)) +
+  geom_tile(color = "white") + geom_text(aes(label = Count), size = 5) +
+  scale_fill_gradient(low = "#E3F2FD", high = "#1E5FA8") + facet_wrap(~Model) +
+  labs(title = "Confusion matrices on the test set") + theme_minimal(base_size = 11)
+ggsave(p("outputs", "figures", "03_confusion.png"), g, width = 8, height = 3.8, dpi = 150)
+g
+```
+
+```{r roc-plot}
+roc_pts <- function(r, name) data.frame(Model = name, FPR = 1 - r$specificities, TPR = r$sensitivities)
+rocdf <- rbind(roc_pts(ev_logit$roc, "Logistic regression"), roc_pts(ev_rf$roc, "Random forest"))
+g <- ggplot(rocdf, aes(FPR, TPR, color = Model)) +
+  geom_line(linewidth = 1) + geom_abline(linetype = "dashed", color = "grey50") +
+  scale_color_manual(values = c("Logistic regression" = "#E65100", "Random forest" = "#1E5FA8")) +
+  labs(title = "ROC curves (test set)", x = "False positive rate", y = "True positive rate") +
+  theme_minimal(base_size = 12)
+ggsave(p("outputs", "figures", "04_roc.png"), g, width = 6, height = 4.2, dpi = 150)
+g
+```
+
+## Threshold sensitivity and OOB error convergence
+
+In cybersecurity, missing a phishing site (**FN**) is costlier than a false alarm (**FP**). Below we test how moving the probability threshold from `0.20` to `0.80` shifts recall, precision, and F1 on the held-out test set for Random Forest.
+
+```{r threshold-sensitivity}
+thrs <- c(0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80)
+thr_rows <- lapply(thrs, function(t) {
+  ev <- evaluate(p_rf, test$Result, thr = t)
+  data.frame(Threshold = t,
+             TP = ev$cm["TP"], FP = ev$cm["FP"], FN = ev$cm["FN"], TN = ev$cm["TN"],
+             Accuracy = round(ev$metrics["Accuracy"], 4),
+             Precision = round(ev$metrics["Precision"], 4),
+             Recall = round(ev$metrics["Recall"], 4),
+             Specificity = round(ev$metrics["Specificity"], 4),
+             F1 = round(ev$metrics["F1"], 4))
+})
+thr_df <- do.call(rbind, thr_rows)
+rownames(thr_df) <- NULL
+thr_df
+
+thr_long <- rbind(
+  data.frame(Threshold = thr_df$Threshold, Metric = "Recall (Catch Rate)", Value = thr_df$Recall),
+  data.frame(Threshold = thr_df$Threshold, Metric = "Precision",           Value = thr_df$Precision),
+  data.frame(Threshold = thr_df$Threshold, Metric = "Specificity",         Value = thr_df$Specificity),
+  data.frame(Threshold = thr_df$Threshold, Metric = "F1 Score",            Value = thr_df$F1)
+)
+g <- ggplot(thr_long, aes(Threshold, Value, color = Metric)) +
+  geom_line(linewidth = 1.1) + geom_point(size = 2.2) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", color = "grey45") +
+  scale_color_manual(values = c("Recall (Catch Rate)" = "#C62828", "Precision" = "#1E5FA8",
+                                "Specificity" = "#2E7D32", "F1 Score" = "#6A1B9A")) +
+  labs(title = "Random Forest: Threshold Sensitivity Trade-off (Test Set)",
+       x = "Decision Threshold", y = "Metric Score") +
+  theme_minimal(base_size = 11)
+ggsave(p("outputs", "figures", "07_threshold_tradeoff.png"), g, width = 7, height = 4.2, dpi = 150)
+g
+```
+
+We also check the Out-of-Bag (OOB) error rate as the number of trees grows from 1 to 300 to confirm convergence.
+
+```{r oob-curve}
+oob_df <- data.frame(
+  Trees = seq_len(nrow(rf$err.rate)),
+  OOB = rf$err.rate[, "OOB"],
+  Phishing = rf$err.rate[, "Phishing"],
+  Legitimate = rf$err.rate[, "Legitimate"]
+)
+oob_long <- rbind(
+  data.frame(Trees = oob_df$Trees, ErrorType = "Overall OOB",      Error = oob_df$OOB),
+  data.frame(Trees = oob_df$Trees, ErrorType = "Phishing Class",   Error = oob_df$Phishing),
+  data.frame(Trees = oob_df$Trees, ErrorType = "Legitimate Class", Error = oob_df$Legitimate)
+)
+g <- ggplot(oob_long, aes(Trees, Error, color = ErrorType)) +
+  geom_line(linewidth = 0.9) +
+  scale_color_manual(values = c("Overall OOB" = "#1E293B", "Phishing Class" = "#C62828", "Legitimate Class" = "#2E7D32")) +
+  labs(title = "Random Forest: Out-of-Bag (OOB) Error vs Number of Trees",
+       x = "Number of Trees (ntree)", y = "Error Rate", color = NULL) +
+  theme_minimal(base_size = 11)
+ggsave(p("outputs", "figures", "08_rf_oob_error.png"), g, width = 7, height = 4.0, dpi = 150)
+g
+```
+
+## Which features matter most?
+
+```{r importance}
+imp <- importance(rf)
+imp_df <- data.frame(feature = rownames(imp), MeanDecreaseGini = imp[, "MeanDecreaseGini"])
+imp_df <- imp_df[order(-imp_df$MeanDecreaseGini), ]
+head(imp_df, 10)
+
+g <- ggplot(head(imp_df, 12), aes(reorder(feature, MeanDecreaseGini), MeanDecreaseGini)) +
+  geom_col(fill = "#1E5FA8") + coord_flip() +
+  labs(title = "Random forest: top 12 features", x = NULL, y = "Mean decrease in Gini impurity") +
+  theme_minimal(base_size = 11)
+ggsave(p("outputs", "figures", "05_importance.png"), g, width = 7, height = 4.2, dpi = 150)
+g
+```
+
+```{r coefs}
+co_df <- data.frame(feature = names(b)[-1], weight = as.numeric(b[-1]))
+co_df <- co_df[order(-abs(co_df$weight)), ]
+head(co_df, 10)
+
+g <- ggplot(head(co_df, 12), aes(reorder(feature, abs(weight)), weight, fill = weight > 0)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "#C62828", "FALSE" = "#2E7D32"), guide = "none") +
+  labs(title = "Regularized logistic regression: 12 largest weights",
+       subtitle = "Positive weight pushes towards Phishing, negative towards Legitimate",
+       x = NULL, y = "Weight") +
+  theme_minimal(base_size = 11)
+ggsave(p("outputs", "figures", "06_logit_weights.png"), g, width = 7, height = 4.2, dpi = 150)
+g
+```
+
+# A fairer estimate: 5-fold cross-validation
+
+One test split can be lucky or unlucky. Cross-validation repeats the experiment 5 times with a different 20% held out each time.
+
+```{r cv}
+set.seed(2026)
+k <- 5
+folds <- sample(rep(1:k, length.out = nrow(dat_u)))
+cv <- data.frame(fold = 1:k, logistic = NA, forest = NA)
+for (i in 1:k) {
+  tr <- dat_u[folds != i, ]; te <- dat_u[folds == i, ]
+  xt <- as.matrix(tr[, feat]); xe <- as.matrix(te[, feat])
+  m1 <- cv.glmnet(xt, tr$Result, family = "binomial", alpha = 0, nfolds = 5)
+  a1 <- mean(ifelse(as.numeric(predict(m1, xe, s = "lambda.min", type = "response")) >= 0.5,
+                    "Phishing", "Legitimate") == te$Result)
+  m2 <- randomForest(Result ~ ., data = tr, ntree = 150)
+  a2 <- mean(predict(m2, te) == te$Result)
+  cv[i, 2:3] <- c(a1, a2)
+}
+round(cv, 4)
+data.frame(model = c("Logistic", "RandomForest"),
+           mean_accuracy = round(c(mean(cv$logistic), mean(cv$forest)), 4),
+           sd = round(c(sd(cv$logistic), sd(cv$forest)), 4))
+```
+
+# What if we do NOT remove duplicates? (data leakage demo)
+
+```{r leak}
+set.seed(2026)
+idx <- sample(nrow(dat_all), round(0.8 * nrow(dat_all)))
+rf_leak <- randomForest(Result ~ ., data = dat_all[idx, ], ntree = 300)
+acc_leak <- mean(predict(rf_leak, dat_all[-idx, ]) == dat_all[-idx, "Result"])
+acc_clean <- unname(metrics["RandomForest", "Accuracy"])
+data.frame(setting = c("Random split WITH duplicates (leaky)", "Duplicates removed first (honest)"),
+           rf_accuracy = round(c(acc_leak, acc_clean), 4))
+```
+
+The leaky number is higher only because the model has often already seen an identical row. Always report the honest number.
+
+# Dry run: one prediction by hand
+
+We take one website from the test set and compute the logistic regression prediction step by step.
+
+```{r dryrun}
+row <- as.numeric(test[1, feat]); names(row) <- feat
+w <- b[-1]; b0 <- b[1]
+contrib <- w * row                              # weight x value for each feature
+z <- b0 + sum(contrib)
+prob <- 1 / (1 + exp(-z))
+top <- head(sort(abs(contrib), decreasing = TRUE), 5)
+cat("Intercept b0 =", round(b0, 3), "\n")
+print(round(contrib[names(top)], 3))
+cat("z = b0 + sum of all 30 (weight x value) =", round(z, 3), "\n")
+cat("Probability of phishing = 1 / (1 + e^-z) =", round(prob, 4), "\n")
+cat("Same value from predict():", round(as.numeric(predict(logit, matrix(row, 1, dimnames = list(NULL, feat)),
+                                                         type = "response")), 4), "\n")
+cat("Decision (threshold 0.5):", ifelse(prob >= 0.5, "Phishing", "Legitimate"),
+    "| True label:", as.character(test$Result[1]), "\n")
+```
+
+# Save everything the Shiny app needs
+
+```{r save}
+desc <- read.csv(p("data", "feature_descriptions.csv"))
+mode_val <- function(x) as.numeric(names(which.max(table(x))))
+assets <- list(
+  features      = feat,
+  info          = desc[match(feat, desc$feature), ],
+  values        = lapply(feat, function(f) sort(unique(dat_u[[f]]))),
+  typical_legit = sapply(feat, function(f) mode_val(dat_u[dat_u$Result == "Legitimate", f])),
+  typical_phish = sapply(feat, function(f) mode_val(dat_u[dat_u$Result == "Phishing", f])),
+  logit_coef    = b,
+  lambda        = lambda_best,
+  test          = test,
+  metrics       = metrics,
+  roc           = rocdf,
+  importance    = imp_df
+)
+names(assets$values) <- feat
+saveRDS(logit,  p("outputs", "models", "logit_ridge_model.rds"))
+saveRDS(rf,     p("outputs", "models", "rf_model.rds"))
+saveRDS(assets, p("outputs", "app_assets.rds"))
+
+write.csv(round(metrics, 4), p("outputs", "metrics.csv"))
+write.csv(cms, p("outputs", "confusion_counts.csv"))
+write.csv(cv, p("outputs", "cross_validation.csv"), row.names = FALSE)
+write.csv(imp_df, p("outputs", "rf_importance.csv"), row.names = FALSE)
+write.csv(co_df, p("outputs", "logit_weights.csv"), row.names = FALSE)
+write.csv(data.frame(feature = names(coef(glm_plain)), plain_glm_weight = round(coef(glm_plain), 3)), p("outputs", "plain_glm_weights.csv"), row.names = FALSE)
+write.csv(cor_df, p("outputs", "feature_correlation.csv"), row.names = FALSE)
+write.csv(thr_df, p("outputs", "threshold_sensitivity.csv"), row.names = FALSE)
+write.csv(data.frame(item = c("rows_raw", "rows_duplicate", "rows_unique", "train", "test",
+                              "train_secs_logistic", "train_secs_forest", "acc_leaky_rf", "acc_honest_rf",
+                              "neg_corr_features"),
+                     value = c(nrow(dat), sum(duplicated(dat)), nrow(dat_u), nrow(train), nrow(test),
+                               round(t_logit, 3), round(t_rf, 3), round(acc_leak, 4), round(acc_clean, 4),
+                               sum(cors < 0))),
+          p("outputs", "run_summary.csv"), row.names = FALSE)
+list.files(p("outputs"), recursive = TRUE)
+```
+
+Now run the app: in the R console type `shiny::runApp("app")` from the project folder.
+
+# Conclusions
+
+* Both models separate phishing from legitimate sites well on the honest (de-duplicated) test set; compare the metrics table above. The random forest is clearly stronger, and the regularized logistic regression is easier to explain.
+* Plain logistic regression hit **complete separation** on `Prefix_Suffix` (no phishing site has the value 1), which gave an unstable weight. Regularization (ridge) fixed this and keeps the weights readable.
+* `SSLfinal_State` and `URL_of_Anchor` dominate in both models, followed by `having_Sub_Domain`, `Prefix_Suffix` and `web_traffic` in the random forest; see the two importance charts.
+* Removing duplicates before splitting lowers the reported accuracy a little, but gives the honest number.
+* Limitations: the features are already extracted (the app cannot read a raw URL), the data is from about 2012 to 2015 so new phishing tricks may not be covered, and a few rows with identical features but different labels add noise.

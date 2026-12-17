@@ -1,0 +1,31 @@
+feature,group,description
+having_IP_Address,Address bar,Uses an IP address instead of a domain name in the URL
+URL_Length,Address bar,Length of the URL (very long URLs can hide suspicious parts)
+Shortining_Service,Address bar,URL uses a shortening service such as TinyURL or bit.ly
+having_At_Symbol,Address bar,URL contains the @ symbol (browser ignores text before it)
+double_slash_redirecting,Address bar,A // appears later in the URL (possible redirect)
+Prefix_Suffix,Address bar,Domain name contains a dash (-) such as pay-pal.com
+having_Sub_Domain,Address bar,Number of sub-domains (dots) in the domain part
+SSLfinal_State,Address bar,HTTPS used and certificate issuer and age look trustworthy
+Domain_registeration_length,Address bar,How long the domain is registered for (short registration is suspicious)
+Favicon,Address bar,Favicon (site icon) is loaded from an external domain
+port,Address bar,Unusual ports open or used
+HTTPS_token,Address bar,The word https used inside the domain part to fool users
+Request_URL,Abnormal,Share of page objects (images and so on) loaded from other domains
+URL_of_Anchor,Abnormal,Share of links (a tags) that point to other domains or to nothing
+Links_in_tags,Abnormal,Share of links in Meta / Script / Link tags that point to other domains
+SFH,Abnormal,Server Form Handler is blank or sends data to another domain
+Submitting_to_email,Abnormal,Form submits data to an email address (mailto or mail())
+Abnormal_URL,Abnormal,Host name does not match the identity in WHOIS records
+Redirect,HTML and JavaScript,Number of times the page redirects
+on_mouseover,HTML and JavaScript,Mouse-over changes the status bar to hide the real link
+RightClick,HTML and JavaScript,Right click is disabled by script
+popUpWidnow,HTML and JavaScript,Pop-up window asks the user to type text
+Iframe,HTML and JavaScript,Invisible iframe or frame border used
+age_of_domain,Domain based,Age of the domain (young domains are suspicious)
+DNSRecord,Domain based,Domain has no DNS record
+web_traffic,Domain based,Popularity of the site by traffic rank
+Page_Rank,Domain based,PageRank value of the site
+Google_Index,Domain based,Whether Google has indexed the page
+Links_pointing_to_page,Domain based,Number of other sites linking to this page
+Statistical_report,Domain based,Host or IP appears in public lists of reported phishing hosts
