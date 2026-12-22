@@ -31,10 +31,10 @@ We build a model that looks at 30 simple facts about a website (is the URL very 
 
 Pipeline: load data -> clean -> split -> train two models -> evaluate -> save models for the Shiny app.
 
-The two models are chosen on purpose:
+The two models are chosen on purpose to match our coursework and benchmark against a non-linear reference:
 
-* **Logistic regression** (with a regularization penalty, like your Regularization lecture): simple, fast, and easy to explain (each feature gets one weight).
-* **Random forest**: many decision trees voting together, usually more accurate on this kind of table.
+* **Primary Model — Regularized Logistic Regression (Ridge / L2):** Directly applies the classification and regularization methods taught in class. It is fast (~1 s), transparent, and explains every prediction as an exact sum of feature weights (`weight x value`), while solving complete separation cleanly.
+* **Secondary Benchmark — Random Forest (300 trees):** A self-studied non-linear tree ensemble included as an upper-bound comparison to measure how much accuracy is gained from non-linear feature interactions (illustrating the classic accuracy vs. interpretability trade-off).
 
 # Load the data
 
@@ -124,7 +124,7 @@ c(train = nrow(train), test = nrow(test))
 rbind(train = table(train$Result), test = table(test$Result))
 ```
 
-# Model 1: Logistic regression (with regularization)
+# Primary Model: Logistic regression (with Ridge regularization)
 
 It learns a weight for every feature, adds them up, and squeezes the total into a probability with the sigmoid function. We model the probability of **Phishing**.
 
@@ -164,9 +164,9 @@ round(sort(abs(b[-1]), decreasing = TRUE)[1:8], 3)
 
 Now the biggest weights are sensible and no weight is extreme. The sign tells the direction: a positive weight pushes towards **Phishing**, a negative weight towards **Legitimate**.
 
-# Model 2: Random forest
+# Secondary Benchmark: Random forest (non-linear comparison)
 
-It builds many decision trees, each on a random sample of rows and a random subset of features, and lets them vote.
+To measure whether non-linear feature interactions improve upon our primary linear model, we also train a 300-tree Random Forest as a secondary benchmark. Each tree trains on a bootstrap sample of rows and inspects a random subset of features (`mtry = 5`) at each split, then all trees vote.
 
 ```{r rf}
 set.seed(2026)
@@ -244,38 +244,43 @@ ggsave(p("outputs", "figures", "04_roc.png"), g, width = 6, height = 4.2, dpi = 
 g
 ```
 
-## Threshold sensitivity and OOB error convergence
+## Threshold sensitivity (Primary Logistic Regression & Benchmark Forest) and OOB convergence
 
-In cybersecurity, missing a phishing site (**FN**) is costlier than a false alarm (**FP**). Below we test how moving the probability threshold from `0.20` to `0.80` shifts recall, precision, and F1 on the held-out test set for Random Forest.
+In cybersecurity, missing a phishing site (**FN**) is costlier than a false alarm (**FP**). Below we test how moving the probability threshold from `0.20` to `0.80` shifts recall, precision, and F1 on the held-out test set for our **primary Ridge Logistic Regression model** (and save the benchmark Random Forest table alongside it).
 
 ```{r threshold-sensitivity}
 thrs <- c(0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80)
-thr_rows <- lapply(thrs, function(t) {
-  ev <- evaluate(p_rf, test$Result, thr = t)
-  data.frame(Threshold = t,
-             TP = ev$cm["TP"], FP = ev$cm["FP"], FN = ev$cm["FN"], TN = ev$cm["TN"],
-             Accuracy = round(ev$metrics["Accuracy"], 4),
-             Precision = round(ev$metrics["Precision"], 4),
-             Recall = round(ev$metrics["Recall"], 4),
-             Specificity = round(ev$metrics["Specificity"], 4),
-             F1 = round(ev$metrics["F1"], 4))
-})
-thr_df <- do.call(rbind, thr_rows)
-rownames(thr_df) <- NULL
-thr_df
+make_thr_df <- function(probs) {
+  rows <- lapply(thrs, function(t) {
+    ev <- evaluate(probs, test$Result, thr = t)
+    data.frame(Threshold = t,
+               TP = ev$cm["TP"], FP = ev$cm["FP"], FN = ev$cm["FN"], TN = ev$cm["TN"],
+               Accuracy = round(ev$metrics["Accuracy"], 4),
+               Precision = round(ev$metrics["Precision"], 4),
+               Recall = round(ev$metrics["Recall"], 4),
+               Specificity = round(ev$metrics["Specificity"], 4),
+               F1 = round(ev$metrics["F1"], 4))
+  })
+  d <- do.call(rbind, rows); rownames(d) <- NULL; d
+}
+
+thr_lr_df <- make_thr_df(p_logit)
+thr_df    <- make_thr_df(p_rf)
+cat("Primary Model (Ridge Logistic Regression) Threshold Sensitivity:\n")
+thr_lr_df
 
 thr_long <- rbind(
-  data.frame(Threshold = thr_df$Threshold, Metric = "Recall (Catch Rate)", Value = thr_df$Recall),
-  data.frame(Threshold = thr_df$Threshold, Metric = "Precision",           Value = thr_df$Precision),
-  data.frame(Threshold = thr_df$Threshold, Metric = "Specificity",         Value = thr_df$Specificity),
-  data.frame(Threshold = thr_df$Threshold, Metric = "F1 Score",            Value = thr_df$F1)
+  data.frame(Threshold = thr_lr_df$Threshold, Metric = "Recall (Catch Rate)", Value = thr_lr_df$Recall),
+  data.frame(Threshold = thr_lr_df$Threshold, Metric = "Precision",           Value = thr_lr_df$Precision),
+  data.frame(Threshold = thr_lr_df$Threshold, Metric = "Specificity",         Value = thr_lr_df$Specificity),
+  data.frame(Threshold = thr_lr_df$Threshold, Metric = "F1 Score",            Value = thr_lr_df$F1)
 )
 g <- ggplot(thr_long, aes(Threshold, Value, color = Metric)) +
   geom_line(linewidth = 1.1) + geom_point(size = 2.2) +
   geom_vline(xintercept = 0.5, linetype = "dashed", color = "grey45") +
   scale_color_manual(values = c("Recall (Catch Rate)" = "#C62828", "Precision" = "#1E5FA8",
                                 "Specificity" = "#2E7D32", "F1 Score" = "#6A1B9A")) +
-  labs(title = "Random Forest: Threshold Sensitivity Trade-off (Test Set)",
+  labs(title = "Ridge Logistic Regression (Primary): Threshold Sensitivity (Test Set)",
        x = "Decision Threshold", y = "Metric Score") +
   theme_minimal(base_size = 11)
 ggsave(p("outputs", "figures", "07_threshold_tradeoff.png"), g, width = 7, height = 4.2, dpi = 150)
@@ -428,6 +433,7 @@ write.csv(imp_df, p("outputs", "rf_importance.csv"), row.names = FALSE)
 write.csv(co_df, p("outputs", "logit_weights.csv"), row.names = FALSE)
 write.csv(data.frame(feature = names(coef(glm_plain)), plain_glm_weight = round(coef(glm_plain), 3)), p("outputs", "plain_glm_weights.csv"), row.names = FALSE)
 write.csv(cor_df, p("outputs", "feature_correlation.csv"), row.names = FALSE)
+write.csv(thr_lr_df, p("outputs", "threshold_sensitivity_lr.csv"), row.names = FALSE)
 write.csv(thr_df, p("outputs", "threshold_sensitivity.csv"), row.names = FALSE)
 write.csv(data.frame(item = c("rows_raw", "rows_duplicate", "rows_unique", "train", "test",
                               "train_secs_logistic", "train_secs_forest", "acc_leaky_rf", "acc_honest_rf",
@@ -443,8 +449,9 @@ Now run the app: in the R console type `shiny::runApp("app")` from the project f
 
 # Conclusions
 
-* Both models separate phishing from legitimate sites well on the honest (de-duplicated) test set; compare the metrics table above. The random forest is clearly stronger, and the regularized logistic regression is easier to explain.
-* Plain logistic regression hit **complete separation** on `Prefix_Suffix` (no phishing site has the value 1), which gave an unstable weight. Regularization (ridge) fixed this and keeps the weights readable.
-* `SSLfinal_State` and `URL_of_Anchor` dominate in both models, followed by `having_Sub_Domain`, `Prefix_Suffix` and `web_traffic` in the random forest; see the two importance charts.
-* Removing duplicates before splitting lowers the reported accuracy a little, but gives the honest number.
+* **Primary Model (Ridge Logistic Regression)** achieves **91.79% honest accuracy (92.38% recall, 0.9771 AUC)** in ~1 second while providing full per-feature explainability (`weight x value`) for every website.
+* Plain logistic regression hit **complete separation** on `Prefix_Suffix` (no phishing site has the value 1), causing an exploding weight (-9.344). **L2 Ridge regularization** (`alpha = 0`, CV-selected `lambda = 0.0347`) resolved this cleanly (-0.846).
+* **Secondary Benchmark (Random Forest, 300 trees)** achieves **95.21% accuracy (0.9906 AUC)**, quantifying the classic **accuracy vs. interpretability trade-off** (+3.42% accuracy from non-linear interactions, at the cost of linear transparency and ~8x slower training).
+* `URL_of_Anchor` and `SSLfinal_State` dominate in both models, followed by `Prefix_Suffix`, `SFH`, `having_Sub_Domain`, and `web_traffic`.
+* Removing 5,206 duplicate rows before splitting prevents data leakage and yields honest generalization metrics.
 * Limitations: the features are already extracted (the app cannot read a raw URL), the data is from about 2012 to 2015 so new phishing tricks may not be covered, and a few rows with identical features but different labels add noise.

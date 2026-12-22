@@ -1,11 +1,12 @@
 # PhishGuard: Phishing Website Detector (R project)
 
 A small data science project for cybersecurity: decide whether a website is **phishing** or **legitimate**
-from 30 simple features, using **logistic regression (ridge regularized)** and **random forest**, then
-demonstrate the model in a **Shiny** web app. Everything is written in R.
+from 30 simple features, driven by **ridge-regularized logistic regression (primary explainable model)** with
+**random forest (secondary non-linear benchmark)** alongside it, then demonstrate both in a **Shiny** web app.
+Everything is written in R.
 
-Results on the honest (de-duplicated) test set: random forest about 95% accuracy, regularized logistic
-regression about 92% accuracy. Training takes only a few seconds.
+Results on the honest (de-duplicated) test set: primary ridge logistic regression **91.79% accuracy (0.9771 AUC)**
+in ~1 second with full per-feature explainability; secondary random forest benchmark **95.21% accuracy (0.9906 AUC)**.
 
 ## Folder map
 
@@ -16,11 +17,12 @@ regression about 92% accuracy. Training takes only a few seconds.
 | `data/README_data.txt` | Source, citation and notes about the data |
 | `notebook/PhishGuard_Notebook.Rmd` | The full R notebook: clean, split, train, evaluate, save |
 | `notebook/PhishGuard_Notebook.html` | The same notebook already run (open in any browser) |
-| `app/app.R` | The Shiny demo app |
+| `app/app.R` | Modern 6-tab Shiny web app: Live URL Auto-Extractor + Manual 30-Feature Mode + Persistent Scan History CSV |
+| `outputs/scan_history.csv` | Persistent dataset log recording every URL & manual scan (timestamp, URL, model, probabilities, verdict, 30 features) |
 | `outputs/` | Saved models, metrics, threshold analysis, charts, visual mindmaps & diagrams (already included) |
-| `docs/PhishGuard_Project_Proposal.pdf` | Project proposal (formal format) |
-| `docs/PhishGuard_Working_Guide.pdf` | Complete Master Working Guide: mindmaps, diagrams, all formulas, 7 numerical dry runs, results, viva Q&A |
-| `docs/PhishGuard_Final_Report.pdf` | Submission-ready Semester Project Final Report (FA23-BCS-115 & FA23-BCS-154) |
+| `docs/PhishGuard_Project_Proposal.pdf` | Original approved project proposal |
+| `docs/PhishGuard_Final_Report.pdf` | Concise 6-page Semester Project Final Report for submission (FA23-BCS-115 & FA23-BCS-154) |
+| `docs/PhishGuard_Master_Study_Book.pdf` | All-in-One Master Study Book: Mindmaps, Formulas, Complete Visual Dry Run, Random Forest Primer, Code Walkthrough & 36 Viva Q&As |
 | `install_packages.R`, `run_app.R`, `PhishGuard.Rproj` | Helpers |
 
 ## Quick start
