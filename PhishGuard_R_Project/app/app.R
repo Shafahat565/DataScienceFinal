@@ -1,10 +1,12 @@
-# PhishGuard - Modern Interactive Shiny Web Application
+# PhishGuard - Fully Dynamic Interactive Shiny Web Application
 # Run from the project folder with:  shiny::runApp("app")  or  source("run_app.R")
-# Features:
-#   1. Live URL Auto-Extractor (parses raw URL -> auto-updates 30 feature dropdowns on screen)
-#   2. Full Manual / Preset Mode (all 30 features remain dynamically editable)
-#   3. Persistent Scan History & Dataset Builder (saves every scan to outputs/scan_history.csv)
-#   4. Modern dark-sidebar + crisp-card UI inspired by ChainVault FinOps
+# Real-time Dynamic Features:
+#   1. Auto-Refreshing Live URL Extractor: typing/pasting ANY URL automatically extracts features,
+#      updates all 30 dropdowns on screen, and refreshes Verdict + Plots in real time!
+#   2. Instant Model & Threshold Reactivity: switching Logistic/Random Forest or sliding the threshold
+#      immediately updates the Verdict card (with live threshold marker), Why-Verdict plots, and
+#      live Model Performance confusion metrics!
+#   3. Full Manual / Preset Mode + Persistent Scan History CSV (outputs/scan_history.csv)
 
 library(shiny)
 library(randomForest)
@@ -21,10 +23,17 @@ HIST_FILE  <- file.path(OUT, "scan_history.csv")
 assets     <- readRDS(file.path(OUT, "app_assets.rds"))
 rf         <- readRDS(file.path(OUT, "models", "rf_model.rds"))
 
-feat       <- assets$features          # the 30 feature names
-info       <- assets$info              # feature, group, description
-b          <- assets$logit_coef        # intercept + 30 weights of Ridge logistic regression
+feat       <- assets$features
+info       <- assets$info
+b          <- assets$logit_coef
 groups     <- unique(info$group)
+
+# Pre-compute held-out test probabilities once for instant live threshold/model reactivity
+test_x     <- as.matrix(assets$test[, feat])
+test_z     <- as.numeric(b["(Intercept)"] + test_x %*% b[feat])
+test_p_lr  <- 1 / (1 + exp(-test_z))
+test_p_rf  <- as.numeric(predict(rf, assets$test[, feat], type = "prob")[, "Phishing"])
+test_truth <- as.character(assets$test$Result)
 
 # ---------------------------------------------------------------- prediction functions
 sigmoid <- function(z) 1 / (1 + exp(-z))
@@ -38,7 +47,7 @@ predict_forest <- function(vals) {
   as.numeric(predict(rf, newdata, type = "prob")[, "Phishing"])
 }
 
-# ---------------------------------------------------------------- URL Auto Feature Extractor (pure R, offline-safe)
+# ---------------------------------------------------------------- Responsive Live URL Feature Extractor
 extract_url_features <- function(raw_url) {
   u <- trimws(raw_url)
   if (!nzchar(u)) return(NULL)
@@ -52,13 +61,11 @@ extract_url_features <- function(raw_url) {
   host      <- tolower(sub(":[0-9]+$", "", host_port))
   has_port  <- grepl(":[0-9]+$", host_port) && !grepl(":(80|443)$", host_port)
 
-  # 10 direct lexical / address-bar features parsed from the URL string
   is_ip      <- grepl("^([0-9]{1,3}\\.){3}[0-9]{1,3}$", host) || grepl("^0x[0-9a-f]+", host)
   u_len      <- nchar(u)
   f_len      <- if (u_len < 54) 1 else if (u_len <= 75) 0 else -1
   is_short   <- grepl("(^|\\.)(bit\\.ly|tinyurl\\.com|goo\\.gl|t\\.co|ow\\.ly|is\\.gd|cutt\\.ly|rb\\.gy|tiny\\.cc)$", host)
   has_at     <- grepl("@", u, fixed = TRUE)
-  # Check for // after protocol
   dbl_slash  <- grepl("//", no_proto, fixed = TRUE)
   has_dash   <- grepl("-", host, fixed = TRUE)
   host_clean <- sub("^www\\.", "", host)
@@ -67,19 +74,19 @@ extract_url_features <- function(raw_url) {
   f_subdom   <- if (dots <= 1) 1 else if (dots == 2) 0 else -1
   https_tok  <- grepl("https", host, fixed = TRUE)
 
-  # Suspicious lexical keywords / risky TLDs for heuristic SSL & DOM baseline
-  sus_kw  <- grepl("(login|verify|secure|account|update|bank|paypal|confirm|signin|free|prize|wallet|urgent)", u, ignore.case = TRUE)
-  bad_tld <- grepl("\\.(xyz|tk|ml|ga|cf|gq|top|club|ru|buzz)$", host)
+  sus_kw   <- grepl("(login|verify|secure|account|update|bank|paypal|confirm|signin|free|prize|wallet|urgent|password)", u, ignore.case = TRUE)
+  bad_tld  <- grepl("\\.(xyz|tk|ml|ga|cf|gq|top|club|ru|buzz|click|info)$", host)
   good_tld <- grepl("\\.(edu|gov|org|edu\\.pk|gov\\.pk|ac\\.uk)$", host)
 
   f_ssl <- if (!has_https) -1 else if (is_ip || is_short || (has_dash && sus_kw) || bad_tld) 0 else 1
 
-  # Start from typical legitimate or typical phishing baseline depending on strong lexical risk
-  risk_flags <- sum(c(is_ip, is_short, has_at, dbl_slash, has_dash, https_tok, !has_https, sus_kw, bad_tld, f_subdom == -1))
-  vals <- if (risk_flags >= 3) as.numeric(assets$typical_phish) else as.numeric(assets$typical_legit)
+  risk_flags <- sum(c(is_ip, is_short, has_at, dbl_slash, has_dash, https_tok, !has_https, sus_kw, bad_tld, f_subdom == -1, has_port))
+
+  # Smooth, responsive baseline so every URL change visibly shifts risk & dropdowns
+  vals <- if (risk_flags >= 2) as.numeric(assets$typical_phish) else as.numeric(assets$typical_legit)
   names(vals) <- feat
 
-  # Apply all 10 directly extracted URL features
+  # Direct 10 lexical/address-bar features
   vals["having_IP_Address"]        <- if (is_ip) -1 else 1
   vals["URL_Length"]               <- f_len
   vals["Shortining_Service"]       <- if (is_short) -1 else 1
@@ -91,17 +98,20 @@ extract_url_features <- function(raw_url) {
   vals["port"]                     <- if (has_port) -1 else 1
   vals["HTTPS_token"]              <- if (https_tok) -1 else 1
 
-  # Refine a few correlated signals when URL is clearly safe (.edu/.gov + https + clean) or clearly risky
-  if (has_https && !is_ip && !has_dash && !is_short && !sus_kw && (good_tld || f_subdom == 1)) {
-    vals["URL_of_Anchor"] <- 1
-    vals["SFH"]           <- 1
-    vals["Prefix_Suffix"] <- 1
-  } else if (risk_flags >= 3) {
-    vals["URL_of_Anchor"] <- -1
-    vals["SFH"]           <- -1
+  # Progressive risk mapping for correlated DOM/domain features
+  if (risk_flags == 0) {
+    vals["URL_of_Anchor"] <- 1; vals["SFH"] <- 1; vals["Links_in_tags"] <- 1
+    vals["web_traffic"] <- 1; vals["Google_Index"] <- 1; vals["DNSRecord"] <- 1
+  } else if (risk_flags == 1) {
+    vals["URL_of_Anchor"] <- 0; vals["SFH"] <- if (good_tld) 1 else 0
+    vals["Links_in_tags"] <- 0; vals["web_traffic"] <- 1
+  } else if (risk_flags == 2) {
+    vals["URL_of_Anchor"] <- -1; vals["SFH"] <- 0; vals["Links_in_tags"] <- -1
+  } else {
+    vals["URL_of_Anchor"] <- -1; vals["SFH"] <- -1; vals["Links_in_tags"] <- -1
+    vals["Abnormal_URL"] <- -1; vals["DNSRecord"] <- if (is_ip) -1 else 1
   }
 
-  # Snap every value to valid choices in dataset
   for (f in feat) {
     valid <- assets$values[[f]]
     if (!(vals[[f]] %in% valid)) vals[[f]] <- valid[which.min(abs(valid - vals[[f]]))]
@@ -113,12 +123,10 @@ extract_url_features <- function(raw_url) {
     vals = vals,
     flags = risk_flags,
     extracted_summary = sprintf(
-      "Host: %s | HTTPS: %s | Length: %d chars (%d) | IP: %s | Dash: %s | Shortener: %s | Subdomains: %d dots (%d)",
-      host, ifelse(has_https, "Yes", "No"), u_len, f_len,
-      ifelse(is_ip, "Yes (-1)", "No (1)"),
-      ifelse(has_dash, "Yes (-1)", "No (1)"),
-      ifelse(is_short, "Yes (-1)", "No (1)"),
-      dots, f_subdom
+      "Host: %s | Risk Flags: %d | HTTPS: %s (SSL=%d) | Len: %d (%d) | IP: %s | Dash: %s | Shortener: %s | Subdomains: %d dots (%d)",
+      host, risk_flags, ifelse(has_https, "Yes", "No"), f_ssl, u_len, f_len,
+      ifelse(is_ip, "Yes", "No"), ifelse(has_dash, "Yes", "No"),
+      ifelse(is_short, "Yes", "No"), dots, f_subdom
     )
   )
 }
@@ -126,15 +134,9 @@ extract_url_features <- function(raw_url) {
 # ---------------------------------------------------------------- Persistent Scan History helpers
 empty_history <- function() {
   base <- data.frame(
-    timestamp     = character(),
-    mode          = character(),
-    url_input     = character(),
-    model         = character(),
-    threshold     = numeric(),
-    prob_logistic = numeric(),
-    prob_rf       = numeric(),
-    verdict       = character(),
-    stringsAsFactors = FALSE
+    timestamp = character(), mode = character(), url_input = character(),
+    model = character(), threshold = numeric(), prob_logistic = numeric(),
+    prob_rf = numeric(), verdict = character(), stringsAsFactors = FALSE
   )
   for (f in feat) base[[f]] <- numeric()
   base
@@ -151,14 +153,14 @@ load_history <- function() {
 append_history <- function(mode_lbl, url_txt, model_lbl, thr_val, p_lr, p_rf, verdict_lbl, vals_vec) {
   h <- load_history()
   row_df <- data.frame(
-    timestamp     = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
-    mode          = mode_lbl,
-    url_input     = if (nzchar(url_txt)) url_txt else "(Manual / Preset Features)",
-    model         = model_lbl,
-    threshold     = thr_val,
+    timestamp = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+    mode = mode_lbl,
+    url_input = if (nzchar(url_txt)) url_txt else "(Manual / Preset Features)",
+    model = model_lbl,
+    threshold = thr_val,
     prob_logistic = round(p_lr, 4),
-    prob_rf       = round(p_rf, 4),
-    verdict       = verdict_lbl,
+    prob_rf = round(p_rf, 4),
+    verdict = verdict_lbl,
     stringsAsFactors = FALSE
   )
   for (f in feat) row_df[[f]] <- as.numeric(vals_vec[[f]])
@@ -167,7 +169,7 @@ append_history <- function(mode_lbl, url_txt, model_lbl, thr_val, p_lr, p_rf, ve
   h_new
 }
 
-# ---------------------------------------------------------------- UI helpers & ChainVault-inspired CSS
+# ---------------------------------------------------------------- ChainVault-inspired CSS
 APP_CSS <- "
   :root {
     --sidebar: #0D1117; --sidebar-card: #161B22; --primary: #1D63ED;
@@ -211,6 +213,7 @@ APP_CSS <- "
   .nav-tabs > li > a { font-weight: 600; color: #475569; border-radius: 8px 8px 0 0; }
   .nav-tabs > li.active > a, .nav-tabs > li.active > a:focus { color: #1D63ED !important; border-bottom-color: transparent; background: #FFFFFF; }
   .pg-extract-badge { background: #EFF6FF; border: 1px solid #BFDBFE; color: #1E3A8A; padding: 8px 12px; border-radius: 7px; font-size: 12px; margin-top: 8px; }
+  .pg-live-strip { background: #161B22; border: 1px solid #30363D; border-radius: 7px; padding: 7px 9px; margin-top: 7px; font-size: 11.5px; color: #CBD5E1; }
 "
 
 feature_input <- function(f) {
@@ -249,17 +252,17 @@ ui <- fluidPage(
         actionButton("btn_phish",  "Typical phishing site",     width = "100%"),
         div(style = "height:6px;"),
         actionButton("btn_random", "Random site from test set", width = "100%"),
-        h4("2. Model Settings"),
+        h4("2. Model Settings (Live)"),
         selectInput("model", "Model that decides",
                     c("Logistic regression", "Random forest"),
                     selected = "Logistic regression"),
-        sliderInput("thr", "Phishing threshold", min = 0.1, max = 0.9, value = 0.5, step = 0.05),
+        sliderInput("thr", "Phishing threshold", min = 0.05, max = 0.95, value = 0.50, step = 0.05),
         h4("3. Live Verdict"),
         uiOutput("verdict"),
         uiOutput("truth"),
         actionButton("btn_save_hist", "Save Current Scan to History", width = "100%", class = "btn-pg-save"),
         hr(style = "border-color:#30363D;"),
-        helpText("Use the Live URL Auto-Extractor OR adjust any of the 30 feature dropdowns manually — verdict & charts update immediately.")
+        helpText("Typing ANY URL, switching models, dragging the threshold slider, or changing any dropdown refreshes the verdict & charts automatically!")
       ),
       mainPanel(
         width = 9,
@@ -267,12 +270,12 @@ ui <- fluidPage(
           id = "main_tabs",
           tabPanel("Detector",
                    div(class = "pg-card pg-url-card",
-                       h4("Live URL Auto-Extractor (Dynamic Feature Mode)", style = "margin-top:0;color:#1D63ED;font-weight:800;"),
-                       p("Enter any URL below to automatically extract URL/address-bar features, adjust the 30 dropdowns on screen, run both models, and log the scan to History. You can still tweak any dropdown manually afterward!",
+                       h4("Live URL Auto-Extractor (Auto-Refreshes As You Type!)", style = "margin-top:0;color:#1D63ED;font-weight:800;"),
+                       p("Start typing or paste ANY URL below — features auto-extract, all 30 dropdowns adjust automatically, and the live verdict refreshes immediately! Click 'Log URL Scan to History' to save it to outputs/scan_history.csv.",
                          style = "font-size:12.5px;color:#475569;margin-bottom:10px;"),
                        fluidRow(
-                         column(8, textInput("url_input", NULL, placeholder = "e.g. http://192.168.1.9/pay-pal-verify/login  or  https://www.comsats.edu.pk", width = "100%")),
-                         column(4, actionButton("btn_extract_url", "Extract Features & Scan URL", width = "100%", class = "btn-pg-primary"))
+                         column(8, textInput("url_input", NULL, placeholder = "Type or paste URL e.g. http://192.168.1.9/pay-pal-verify/login  or  https://www.comsats.edu.pk", width = "100%")),
+                         column(4, actionButton("btn_extract_url", "Log URL Scan to History", width = "100%", class = "btn-pg-primary"))
                        ),
                        div(style = "margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;",
                            actionButton("btn_sample_phish_url", "Try Phishing URL Example", style = "font-size:11.5px;padding:4px 10px;"),
@@ -284,7 +287,7 @@ ui <- fluidPage(
           tabPanel("Why this verdict?",
                    div(class = "pg-card",
                      fluidRow(
-                       column(5, h4("Both models side by side", style="font-weight:700;"), plotOutput("probplot", height = 260)),
+                       column(5, h4("Both models side by side (Live Threshold)", style="font-weight:700;"), plotOutput("probplot", height = 260)),
                        column(7, h4("What pushed the logistic regression?", style="font-weight:700;"),
                               plotOutput("contribplot", height = 330))
                      ),
@@ -304,7 +307,12 @@ ui <- fluidPage(
                    )),
           tabPanel("Model performance",
                    div(class = "pg-card",
-                     p("Results on the held-out test set (5,206 duplicate rows removed before stratified 80/20 splitting)."),
+                     h4("Live Threshold Impact on Held-Out Test Set (1,170 Unique Websites)", style = "margin-top:0;color:#1D63ED;font-weight:800;"),
+                     p("Switch 'Model that decides' or slide 'Phishing threshold' in the sidebar to see TP, FP, FN, TN, Recall & Precision update live!", style = "font-size:12.5px;color:#475569;"),
+                     uiOutput("live_perf_kpis")
+                   ),
+                   div(class = "pg-card",
+                     h4("Baseline Comparison at Default Threshold (0.50)", style = "margin-top:0;font-weight:700;"),
                      tableOutput("metrics"),
                      fluidRow(
                        column(6, plotOutput("rocplot", height = 320)),
@@ -316,12 +324,11 @@ ui <- fluidPage(
                    div(class = "pg-card",
                      h4("About PhishGuard", style = "font-weight:700;margin-top:0;"),
                      p("PhishGuard classifies websites as phishing or legitimate using 30 website features — supporting BOTH ",
-                       strong("Live URL Auto-Extraction"), " and ", strong("Manual Feature Editing"), ", plus persistent ",
+                       strong("Real-Time Live URL Auto-Extraction"), " and ", strong("Manual Feature Editing"), ", plus persistent ",
                        strong("Scan History CSV logging"), "."),
                      p("Data: Phishing Websites dataset, UCI Machine Learning Repository (Mohammad and McCluskey, 2012),",
                        "https://doi.org/10.24432/C51W2X."),
-                     p("Models: ridge-regularized logistic regression (primary explainable model, 91.79% Acc / 0.9771 AUC) and random forest (secondary non-linear benchmark, 95.21% Acc / 0.9906 AUC), trained in R."),
-                     p(strong("Note on URL Extractor:"), "10 lexical/address-bar features are parsed directly offline from the entered URL string without external APIs; DOM/WHOIS features are initialized from lexical risk cues and remain freely editable in the dropdowns.")
+                     p("Models: ridge-regularized logistic regression (primary explainable model, 91.79% Acc / 0.9771 AUC) and random forest (secondary non-linear benchmark, 95.21% Acc / 0.9906 AUC), trained in R.")
                    ))
         )
       )
@@ -332,25 +339,58 @@ ui <- fluidPage(
 # ---------------------------------------------------------------- server
 server <- function(input, output, session) {
 
-  set_inputs <- function(vals) {
-    for (f in feat) updateSelectInput(session, paste0("f_", f), selected = as.character(vals[[f]]))
-  }
-
+  # Central reactive feature vector (instantaneous updates even across tabs!)
+  init_vals <- as.numeric(assets$typical_legit); names(init_vals) <- feat
+  vals_rv     <- reactiveVal(init_vals)
+  syncing_ui  <- reactiveVal(FALSE)
   example     <- reactiveVal(NULL)
   extract_msg <- reactiveVal(NULL)
   history_rv  <- reactiveVal(load_history())
 
-  observeEvent(input$btn_legit, { example(NULL); extract_msg(NULL); set_inputs(assets$typical_legit) })
-  observeEvent(input$btn_phish, { example(NULL); extract_msg(NULL); set_inputs(assets$typical_phish) })
-  observeEvent(input$btn_random, {
-    extract_msg(NULL)
-    i <- sample(nrow(assets$test), 1)
-    row <- assets$test[i, ]
-    example(list(vals = as.numeric(row[feat]), label = as.character(row$Result)))
-    set_inputs(as.list(row[feat]))
+  apply_feature_vector <- function(vals) {
+    v <- as.numeric(vals[feat]); names(v) <- feat
+    syncing_ui(TRUE)
+    vals_rv(v)
+    for (f in feat) updateSelectInput(session, paste0("f_", f), selected = as.character(v[[f]]))
+    session$onFlushed(function() syncing_ui(FALSE), once = TRUE)
+  }
+
+  # Watch ANY manual edit on the 30 dropdowns -> immediately update vals_rv()
+  lapply(feat, function(f) {
+    observeEvent(input[[paste0("f_", f)]], {
+      if (isTRUE(syncing_ui())) return()
+      x <- suppressWarnings(as.numeric(input[[paste0("f_", f)]]))
+      if (is.na(x)) return()
+      cur <- vals_rv()
+      if (!identical(unname(cur[f]), x)) {
+        cur[f] <- x
+        vals_rv(cur)
+      }
+    }, ignoreInit = TRUE)
   })
 
-  # Sample URL helper buttons
+  # Quick Fill Preset buttons
+  observeEvent(input$btn_legit, {
+    example(NULL); extract_msg(NULL)
+    updateTextInput(session, "url_input", value = "")
+    apply_feature_vector(assets$typical_legit)
+  })
+  observeEvent(input$btn_phish, {
+    example(NULL); extract_msg(NULL)
+    updateTextInput(session, "url_input", value = "")
+    apply_feature_vector(assets$typical_phish)
+  })
+  observeEvent(input$btn_random, {
+    extract_msg(NULL)
+    updateTextInput(session, "url_input", value = "")
+    i <- sample(nrow(assets$test), 1)
+    row <- assets$test[i, ]
+    rv <- as.numeric(row[feat]); names(rv) <- feat
+    example(list(vals = rv, label = as.character(row$Result)))
+    apply_feature_vector(rv)
+  })
+
+  # Sample URL buttons -> immediately populate text box (which auto-triggers live extraction!)
   observeEvent(input$btn_sample_phish_url, {
     updateTextInput(session, "url_input", value = "http://192.168.1.9/pay-pal-verify/urgent-login?confirm=1")
   })
@@ -358,13 +398,26 @@ server <- function(input, output, session) {
     updateTextInput(session, "url_input", value = "https://www.comsats.edu.pk/admissions")
   })
 
-  # Live URL Auto-Extractor -> updates all 30 dropdowns + logs automatically to Scan History!
-  observeEvent(input$btn_extract_url, {
-    req(nzchar(trimws(input$url_input)))
-    ext <- extract_url_features(input$url_input)
+  # AUTO-REFRESH AS USER TYPES OR PASTES ANY URL (debounced 250ms for smooth typing!)
+  url_debounced <- debounce(reactive(input$url_input), 250)
+  observeEvent(url_debounced(), {
+    u_txt <- trimws(url_debounced())
+    if (!nzchar(u_txt)) return()
+    ext <- extract_url_features(u_txt)
     if (is.null(ext)) return()
     example(NULL)
-    set_inputs(as.list(ext$vals))
+    apply_feature_vector(ext$vals)
+    extract_msg(paste0(ext$extracted_summary, "  |  Live auto-updated!"))
+  }, ignoreInit = TRUE)
+
+  # Explicit "Log URL Scan to History" button -> extracts + persists to scan_history.csv
+  observeEvent(input$btn_extract_url, {
+    u_txt <- trimws(input$url_input)
+    req(nzchar(u_txt))
+    ext <- extract_url_features(u_txt)
+    if (is.null(ext)) return()
+    example(NULL)
+    apply_feature_vector(ext$vals)
     lr  <- predict_logistic(ext$vals)
     prf <- predict_forest(ext$vals)
     chosen <- if (input$model == "Random forest") prf else lr$prob
@@ -372,6 +425,7 @@ server <- function(input, output, session) {
     h_new  <- append_history("URL Auto-Extract", ext$url, input$model, input$thr, lr$prob, prf, v_lbl, ext$vals)
     history_rv(h_new)
     extract_msg(paste0(ext$extracted_summary, "  |  Logged to Scan History (#", nrow(h_new), ")"))
+    showNotification(paste0("Logged URL scan #", nrow(h_new), " to outputs/scan_history.csv"), type = "message", duration = 2.5)
   })
 
   # Manual Save to History button
@@ -380,7 +434,7 @@ server <- function(input, output, session) {
     h_new <- append_history("Manual / Preset", trimws(input$url_input), input$model, input$thr,
                             r$p_lr, r$p_rf, r$label, r$vals)
     history_rv(h_new)
-    showNotification(paste0("Saved scan #", nrow(h_new), " to outputs/scan_history.csv"), type = "message", duration = 3)
+    showNotification(paste0("Saved scan #", nrow(h_new), " to outputs/scan_history.csv"), type = "message", duration = 2.5)
   })
 
   observeEvent(input$btn_clear_hist, {
@@ -392,25 +446,17 @@ server <- function(input, output, session) {
   output$extract_status <- renderUI({
     msg <- extract_msg()
     if (is.null(msg)) return(NULL)
-    div(class = "pg-extract-badge", strong("Auto-Extracted from URL: "), msg)
+    div(class = "pg-extract-badge", strong("Live Auto-Extracted: "), msg)
   })
 
-  current <- reactive({
-    v <- sapply(feat, function(f) {
-      x <- input[[paste0("f_", f)]]
-      req(x)
-      as.numeric(x)
-    })
-    names(v) <- feat
-    v
-  })
-
+  # Reactive prediction engine -> re-runs instantly on ANY feature, model, or threshold change!
   result <- reactive({
-    v   <- current()
+    v   <- vals_rv()
     lr  <- predict_logistic(v)
     prf <- predict_forest(v)
     chosen <- if (input$model == "Random forest") prf else lr$prob
     list(vals = v, z = lr$z, p_lr = lr$prob, p_rf = prf, prob = chosen,
+         model = input$model, thr = input$thr,
          label = if (chosen >= input$thr) "PHISHING" else "LEGITIMATE")
   })
 
@@ -418,17 +464,26 @@ server <- function(input, output, session) {
     r <- result()
     col <- if (r$label == "PHISHING") "#CF222E" else "#1A7F37"
     pct <- round(100 * r$prob, 1)
-    div(style = paste0("padding:13px;border-radius:10px;color:white;background:", col, ";box-shadow:0 2px 8px rgba(0,0,0,0.25);"),
-        h3(r$label, style = "margin:0 0 4px 0;font-weight:800;letter-spacing:0.5px;"),
-        div(sprintf("Phishing risk: %.1f%%", pct), style = "font-size:13px;font-weight:600;"),
-        div(style = "background:rgba(255,255,255,0.25);height:7px;border-radius:4px;margin-top:7px;overflow:hidden;",
-            div(style = paste0("background:#FFFFFF;height:100%;width:", min(100, max(2, pct)), "%;"))))
+    thr_pct <- round(100 * r$thr, 0)
+    tagList(
+      div(style = paste0("padding:13px;border-radius:10px;color:white;background:", col, ";box-shadow:0 2px 8px rgba(0,0,0,0.25);"),
+          div(style = "font-size:10.5px;text-transform:uppercase;opacity:0.9;font-weight:700;letter-spacing:0.5px;",
+              sprintf("%s  |  Thr: %d%%", r$model, thr_pct)),
+          h3(r$label, style = "margin:2px 0 4px 0;font-weight:800;letter-spacing:0.5px;"),
+          div(sprintf("Phishing risk: %.1f%%", pct), style = "font-size:13.5px;font-weight:700;"),
+          div(style = "position:relative;background:rgba(255,255,255,0.25);height:8px;border-radius:4px;margin-top:8px;",
+              div(style = paste0("background:#FFFFFF;height:100%;border-radius:4px;width:", min(100, max(2, pct)), "%;")),
+              div(style = paste0("position:absolute;top:-3px;bottom:-3px;width:2px;background:#FDE68A;left:", thr_pct, "%;")))
+      ),
+      div(class = "pg-live-strip",
+          HTML(sprintf("<b>Logistic:</b> %.1f%% &nbsp;|&nbsp; <b>Forest:</b> %.1f%%", 100 * r$p_lr, 100 * r$p_rf)))
+    )
   })
 
   output$truth <- renderUI({
     ex <- example()
     if (is.null(ex)) return(NULL)
-    if (!isTRUE(all.equal(unname(current()), ex$vals))) return(NULL)
+    if (!isTRUE(all.equal(unname(vals_rv()), unname(ex$vals)))) return(NULL)
     div(style = "margin-top:8px;padding:6px 10px;border-radius:6px;background:#1C2636;border:1px solid #388BFD;font-size:12.5px;color:#E2E8F0;",
         "True label: ", strong(toupper(ex$label), style = "color:#FDE68A;"))
   })
@@ -436,10 +491,11 @@ server <- function(input, output, session) {
   output$probplot <- renderPlot({
     r <- result()
     par(mar = c(4, 7.5, 2, 1))
+    cols <- if (r$model == "Logistic regression") c("#D97706", "#94A3B8") else c("#94A3B8", "#1D63ED")
     bp <- barplot(c(`Logistic` = r$p_lr, `Random forest` = r$p_rf), horiz = TRUE, xlim = c(0, 1),
-                  col = c("#D97706", "#1D63ED"), las = 1, xlab = "Probability of phishing", border = NA)
-    abline(v = input$thr, lty = 2, lwd = 2, col = "#0D1117")
-    text(input$thr, max(bp) + 0.75, sprintf("thr = %.2f", input$thr), cex = 0.85, xpd = NA, font = 2)
+                  col = cols, las = 1, xlab = "Probability of phishing (highlighted = active model)", border = NA)
+    abline(v = r$thr, lty = 2, lwd = 2.2, col = "#0D1117")
+    text(r$thr, max(bp) + 0.75, sprintf("thr = %.2f", r$thr), cex = 0.85, xpd = NA, font = 2)
   })
 
   output$contribplot <- renderPlot({
@@ -454,12 +510,30 @@ server <- function(input, output, session) {
 
   output$working <- renderText({
     r <- result()
-    paste0("Primary Model — Ridge Logistic Regression:\n",
+    paste0("Active Decision Rule: ", r$model, " >= ", sprintf("%.2f", r$thr), "  -->  ", r$label, "\n\n",
+           "Primary Model — Ridge Logistic Regression:\n",
            "  z = intercept + sum(weight x value) = ", round(b["(Intercept)"], 3), " + ",
            round(r$z - b["(Intercept)"], 3), " = ", round(r$z, 3), "\n",
            "  probability = 1 / (1 + e^(-z)) = ", round(r$p_lr, 4), "\n",
            "Secondary Benchmark — Random Forest (300 trees):\n",
            "  share of trees voting phishing = ", round(r$p_rf, 4), " (", round(r$p_rf * 300), " / 300 trees)\n")
+  })
+
+  output$live_perf_kpis <- renderUI({
+    probs <- if (input$model == "Random forest") test_p_rf else test_p_lr
+    preds <- ifelse(probs >= input$thr, "Phishing", "Legitimate")
+    tp <- sum(preds == "Phishing"   & test_truth == "Phishing")
+    fp <- sum(preds == "Phishing"   & test_truth == "Legitimate")
+    fn <- sum(preds == "Legitimate" & test_truth == "Phishing")
+    tn <- sum(preds == "Legitimate" & test_truth == "Legitimate")
+    acc  <- 100 * (tp + tn) / length(test_truth)
+    prec <- if ((tp + fp) > 0) 100 * tp / (tp + fp) else 0
+    rec  <- if ((tp + fn) > 0) 100 * tp / (tp + fn) else 0
+    div(class = "pg-kpi-row",
+        div(class = "pg-kpi",       div(class = "pg-kpi-lbl", paste0(input$model, " Acc @ ", input$thr)), div(class = "pg-kpi-val", sprintf("%.2f%%", acc))),
+        div(class = "pg-kpi green", div(class = "pg-kpi-lbl", "Recall (Phishing Caught)"),                div(class = "pg-kpi-val", sprintf("%.2f%%", rec))),
+        div(class = "pg-kpi amber", div(class = "pg-kpi-lbl", "Precision"),                               div(class = "pg-kpi-val", sprintf("%.2f%%", prec))),
+        div(class = "pg-kpi red",   div(class = "pg-kpi-lbl", "Missed (FN) / False Alarm (FP)"),          div(class = "pg-kpi-val", sprintf("%d / %d", fn, fp))))
   })
 
   output$hist_kpis <- renderUI({
@@ -477,8 +551,8 @@ server <- function(input, output, session) {
 
   output$history_table <- renderTable({
     h <- history_rv()
-    if (nrow(h) == 0) return(data.frame(Message = "No scans logged yet. Enter a URL on the Detector tab or click 'Save Current Scan to History'."))
-    h[, c("timestamp", "mode", "url_input", "model", "prob_logistic", "prob_rf", "verdict")]
+    if (nrow(h) == 0) return(data.frame(Message = "No scans logged yet. Type a URL and click 'Log URL Scan to History', or click 'Save Current Scan to History'."))
+    h[, c("timestamp", "mode", "url_input", "model", "threshold", "prob_logistic", "prob_rf", "verdict")]
   }, rownames = FALSE)
 
   output$dl_history <- downloadHandler(
